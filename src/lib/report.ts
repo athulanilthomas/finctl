@@ -20,6 +20,57 @@ export function transactionsForPeriod(transactions: Transaction[], period: strin
   return period === allMonths ? transactions : transactions.filter(({ date }) => date.startsWith(period))
 }
 
+export type GeminiScope = 'uncategorized' | 'all'
+type GeminiMerchantGroup = { ids: number[]; reviewed: boolean }
+export type GeminiMerchantGroups = Record<GeminiScope, ReadonlyMap<string, GeminiMerchantGroup>>
+
+function addGeminiMerchant(groups: Map<string, GeminiMerchantGroup>, name: string, id: number, reviewed: boolean) {
+  const group = groups.get(name)
+  if (group) {
+    group.ids.push(id)
+    group.reviewed &&= reviewed
+  } else {
+    groups.set(name, { ids: [id], reviewed })
+  }
+}
+
+export function categorizePurchases(
+  activity: readonly Transaction[],
+  merchantNames: ReadonlyMap<number, string>,
+  labels: {
+    manual: ReadonlyMap<number, Category>
+    browser: ReadonlyMap<string, Category>
+    gemini: ReadonlyMap<string, Category>
+    geminiReview: ReadonlyMap<number, Category>
+  },
+) {
+  const groups = { uncategorized: new Map<string, GeminiMerchantGroup>(), all: new Map<string, GeminiMerchantGroup>() }
+  const browserMerchants = new Set<string>()
+  const transactions = activity.map((transaction) => {
+    if (transaction.kind !== 'purchase') return transaction
+    const edit = labels.manual.get(transaction.id)
+    if (edit) return { ...transaction, category: edit }
+
+    const name = merchantNames.get(transaction.id)
+    const review = labels.geminiReview.get(transaction.id)
+    if (name) addGeminiMerchant(groups.all, name, transaction.id, review !== undefined)
+    if (review && review !== 'uncategorized') return { ...transaction, category: review }
+    if (transaction.category !== 'uncategorized') return transaction
+
+    const local = labels.browser.get(transaction.merchant)
+    if (local && local !== 'uncategorized') return { ...transaction, category: local }
+
+    if (name) {
+      const category = labels.gemini.get(name)
+      if (review === undefined) addGeminiMerchant(groups.uncategorized, name, transaction.id, category !== undefined)
+      if (category && category !== 'uncategorized') return { ...transaction, category }
+    }
+    if (transaction.merchant.length >= 3 && !local) browserMerchants.add(transaction.merchant)
+    return transaction
+  })
+  return { transactions, groups, browserMerchants }
+}
+
 export type CategoryTotal = { category: Category; amount: number; count: number }
 
 export function summarize(transactions: Transaction[]) {

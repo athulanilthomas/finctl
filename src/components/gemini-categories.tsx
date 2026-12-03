@@ -9,28 +9,33 @@ import { DialogClose, DialogFooter } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import type { Category } from '@/lib/categories'
 import { classifyWithGemini, geminiBatchSize } from '@/lib/gemini'
 import { defaultGeminiModel, geminiModels } from '@/lib/gemini-models'
 import type { GeminiModel } from '@/lib/gemini-models'
+import type { GeminiMerchantGroups, GeminiScope } from '@/lib/report'
 
-export function GeminiCategories({ names, labels, savedKey, onSavedKeyChange, onBatch, onBack, onComplete }: {
-  names: ReadonlyMap<string, number>
-  labels: Map<string, Category>
+export function GeminiCategories({ groups, periodLabel, canReview, savedKey, onSavedKeyChange, onBatch, onBack, onComplete }: {
+  groups: GeminiMerchantGroups
+  periodLabel: string
+  canReview: boolean
   savedKey: string | null
   onSavedKeyChange: (key: string | null) => boolean
-  onBatch: (batch: Map<string, Category>) => void
+  onBatch: (scope: GeminiScope, batch: ReadonlyMap<string, Category>) => void
   onBack: () => void
   onComplete: () => void
 }) {
   const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
   const [model, setModel] = useState<GeminiModel>(defaultGeminiModel)
+  const [scope, setScope] = useState<GeminiScope>('uncategorized')
   const keyInput = useRef<HTMLInputElement>(null)
   const backButton = useRef<HTMLButtonElement>(null)
   const focusAfterForget = useRef(false)
   const run = useRef<AbortController | null>(null)
-  const remaining = [...names.keys()].filter((name) => !labels.has(name))
+  const names = groups[scope]
+  const remaining = [...names].filter(([, group]) => !group.reviewed).map(([name]) => name)
   const completed = names.size - remaining.length
 
   useEffect(() => () => { run.current?.abort() }, [])
@@ -64,11 +69,11 @@ export function GeminiCategories({ names, labels, savedKey, onSavedKeyChange, on
     setError('')
     try {
       for (let i = 0; i < remaining.length; i += geminiBatchSize) {
-        const names = remaining.slice(i, i + geminiBatchSize)
-        const categories = await classifyWithGemini(names, key, controller.signal, model)
+        const batchNames = remaining.slice(i, i + geminiBatchSize)
+        const categories = await classifyWithGemini(batchNames, key, controller.signal, model)
         if (controller.signal.aborted) return
         if (i === 0 && savedKey === null) onSavedKeyChange(key)
-        onBatch(new Map(names.map((name, index) => [name, categories[index]])))
+        onBatch(scope, new Map(batchNames.map((name, index) => [name, categories[index]])))
       }
       onComplete()
     } catch (error) {
@@ -93,14 +98,44 @@ export function GeminiCategories({ names, labels, savedKey, onSavedKeyChange, on
         </div>
       ) : (
         <>
+          {canReview && (
+            <div className="grid gap-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+                <p id="gemini-scope" className="text-sm font-medium">Merchant scope</p>
+                <span className="text-xs text-muted-foreground">{periodLabel}</span>
+              </div>
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                spacing={0}
+                className="grid w-full grid-cols-2 items-stretch"
+                aria-labelledby="gemini-scope"
+                value={scope}
+                onValueChange={(value) => {
+                  if (value !== 'uncategorized' && value !== 'all') return
+                  setScope(value)
+                  setError('')
+                }}
+              >
+                <ToggleGroupItem value="uncategorized" className="h-auto min-h-11 py-1 leading-tight whitespace-normal">Uncategorized only</ToggleGroupItem>
+                <ToggleGroupItem value="all" className="h-auto min-h-11 py-1 leading-tight whitespace-normal">All merchants</ToggleGroupItem>
+              </ToggleGroup>
+              {scope === 'all' && <p className="text-xs text-muted-foreground">Review automatic categories. Your edits take priority.</p>}
+              {!remaining.length && (
+                <p role="status" className="text-sm text-muted-foreground">
+                  {scope === 'uncategorized' ? 'Choose All merchants to review automatic categories.' : 'Gemini has reviewed this scope.'}
+                </p>
+              )}
+            </div>
+          )}
           {remaining.length > 0 && (
             <>
               <GeminiModelPicker model={model} onChange={setModel} />
               <div className="min-w-0 overflow-hidden rounded-lg border bg-muted/20">
                 <p id="gemini-names" className="border-b bg-muted/40 px-3 py-2 font-medium">Merchant names to send ({remaining.length})</p>
-                <ul tabIndex={0} aria-labelledby="gemini-names" className="max-h-24 divide-y overflow-auto px-3 text-muted-foreground sm:max-h-32">
+                <ul tabIndex={0} aria-labelledby="gemini-names" className="max-h-24 divide-y overflow-auto overscroll-contain px-3 text-muted-foreground sm:max-h-32">
                   {remaining.map((name) => {
-                    const count = names.get(name) ?? 1
+                    const count = names.get(name)?.ids.length ?? 1
                     return (
                       <li key={name} className="flex items-baseline justify-between gap-2 py-1.5">
                         <span className="min-w-0 wrap-anywhere">{name}</span>
@@ -127,7 +162,7 @@ export function GeminiCategories({ names, labels, savedKey, onSavedKeyChange, on
                 <Input ref={keyInput} id="gemini-key" type="password" autoComplete="off" aria-describedby="gemini-key-hint" required className="min-h-11 text-base sm:text-sm" />
                 <p id="gemini-key-hint" className="text-xs text-muted-foreground">Saved for this tab after a successful request.</p>
               </>
-            ) : <p role="status" className="text-muted-foreground">Key removed from this tab.</p>}
+            ) : !canReview && <p role="status" className="text-muted-foreground">Key removed from this tab.</p>}
             {remaining.length > 0 && (
               <a href="https://aistudio.google.com/docs/terms#unpaid-services" target="_blank" rel="noreferrer" className="w-fit text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground">
                 Google’s Gemini API data terms
@@ -137,13 +172,13 @@ export function GeminiCategories({ names, labels, savedKey, onSavedKeyChange, on
         </>
       )}
       {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
-      <DialogFooter className="flex-row flex-wrap justify-between sm:justify-between">
+      <DialogFooter className="flex-row flex-wrap justify-between max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:-mx-4 max-sm:border-t max-sm:bg-popover max-sm:px-4 max-sm:py-2 sm:justify-between">
         {working ? (
           <DialogClose asChild><Button type="button" variant="outline" className="min-h-11">Cancel</Button></DialogClose>
         ) : (
           <>
             <Button ref={backButton} type="button" variant="ghost" className="min-h-11" onClick={onBack}><ArrowLeft aria-hidden="true" /> Back</Button>
-            {remaining.length > 0 && <Button type="submit" className="min-h-11">Send names to Gemini <ArrowRight aria-hidden="true" /></Button>}
+            {remaining.length > 0 && <Button type="submit" className="min-h-11">Send to Gemini <ArrowRight aria-hidden="true" /></Button>}
           </>
         )}
       </DialogFooter>
