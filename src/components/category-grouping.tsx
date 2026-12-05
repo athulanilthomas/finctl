@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardTitle } from '@/components/ui/c
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { Progress } from '@/components/ui/progress'
 import type { Category } from '@/lib/categories'
+import type { GeminiMerchantGroups, GeminiScope } from '@/lib/report'
 
 const aiIconClass = 'grid size-10 shrink-0 place-items-center rounded-lg bg-linear-to-br from-(--chart-2)/20 to-(--chart-2)/5 text-blue-700 ring-1 ring-inset ring-(--chart-2)/25 dark:text-blue-300'
 const providerClass = 'h-auto min-w-0 justify-start gap-3 rounded-lg p-3 text-left whitespace-normal disabled:opacity-100 disabled:shadow-none motion-reduce:transition-none'
@@ -21,9 +22,9 @@ function readGeminiKey() {
   }
 }
 
-export function CategoryGrouping({ names, labels, uncategorized, browser, onBrowser, onGeminiBatch }: {
-  names: ReadonlyMap<string, number>
-  labels: Map<string, Category>
+export function CategoryGrouping({ groups, periodLabel, uncategorized, browser, onBrowser, onGeminiBatch }: {
+  groups: GeminiMerchantGroups
+  periodLabel: string
   uncategorized: number
   browser: {
     availability: Availability | null
@@ -33,17 +34,16 @@ export function CategoryGrouping({ names, labels, uncategorized, browser, onBrow
     failed: boolean
   }
   onBrowser: () => void
-  onGeminiBatch: (batch: Map<string, Category>) => void
+  onGeminiBatch: (scope: GeminiScope, batch: ReadonlyMap<string, Category>) => void
 }) {
   const [open, setOpen] = useState(false)
   const [gemini, setGemini] = useState(false)
   const [savedKey, setSavedKey] = useState(readGeminiKey)
   const title = useRef<HTMLHeadingElement>(null)
   const { availability, hasMerchants, running, download, failed } = browser
-  const reviewed = [...names.keys()].filter((name) => labels.has(name)).length
-  const pending = names.size - reviewed
+  const reviewed = [...groups.all].filter(([name, group]) => group.reviewed || groups.uncategorized.get(name)?.reviewed).length
   const browserReady = availability !== null && availability !== 'unavailable' && hasMerchants && !running
-  const geminiHasMerchants = pending > 0
+  const geminiHasMerchants = [...groups.all.values()].some((group) => !group.reviewed)
   const geminiReady = !running && (geminiHasMerchants || savedKey !== null)
   const browserDetails = running ? 'Grouping purchases on this device…'
     : availability === null ? 'Checking browser support…'
@@ -51,9 +51,9 @@ export function CategoryGrouping({ names, labels, uncategorized, browser, onBrow
         : hasMerchants ? 'Group uncategorized purchases in this report. Data stays on this device.'
           : 'No remaining purchases to group.'
   const geminiDetails = running ? 'Available when browser grouping finishes.'
-    : geminiHasMerchants ? `Group ${pending} uncategorized ${pending === 1 ? 'merchant' : 'merchants'} using your Gemini API key.`
+    : geminiHasMerchants ? 'Group remaining merchants or review all automatic categories.'
       : savedKey ? 'Manage the API key saved for this tab.'
-        : 'No uncategorized merchants ready to send.'
+        : 'No merchants ready to send.'
 
   useEffect(() => {
     if (open) title.current?.focus()
@@ -70,7 +70,7 @@ export function CategoryGrouping({ names, labels, uncategorized, browser, onBrow
     }
   }
 
-  if (!names.size && !uncategorized && !running && !failed && !savedKey && !open) return null
+  if (!groups.all.size && !uncategorized && !running && !failed && !savedKey && !open) return null
 
   let status = 'Choose a provider to review merchant categories.'
   if (running) {
@@ -114,7 +114,7 @@ export function CategoryGrouping({ names, labels, uncategorized, browser, onBrow
         </CardContent>
       </Card>
       <DialogContent
-        className="max-h-[calc(100dvh-2rem)] gap-5 overflow-y-auto p-4 sm:max-w-lg sm:p-6"
+        className="max-h-[calc(100dvh-2rem)] gap-5 overflow-y-auto p-4 max-sm:scroll-pb-16 sm:max-w-lg sm:p-6"
         onOpenAutoFocus={(event) => {
           event.preventDefault()
           title.current?.focus()
@@ -135,8 +135,9 @@ export function CategoryGrouping({ names, labels, uncategorized, browser, onBrow
         </DialogHeader>
         {gemini ? open && (
           <GeminiCategories
-            names={names}
-            labels={labels}
+            groups={groups}
+            periodLabel={periodLabel}
+            canReview={geminiHasMerchants}
             savedKey={savedKey}
             onSavedKeyChange={changeSavedKey}
             onBatch={onGeminiBatch}

@@ -15,7 +15,8 @@ import { categoryLabels } from '@/lib/categories'
 import type { Category } from '@/lib/categories'
 import { geminiMerchantNames } from '@/lib/gemini'
 import { groupMerchants, localAiAvailability } from '@/lib/local-ai'
-import { allMonths, formatAmount, formatMonth, formatRange, monthsIn, summarize, transactionsForPeriod } from '@/lib/report'
+import { allMonths, categorizePurchases, formatAmount, formatMonth, formatRange, monthsIn, summarize, transactionsForPeriod } from '@/lib/report'
+import type { GeminiScope } from '@/lib/report'
 import type { Statement } from '@/lib/statement'
 
 const CategoryChart = lazy(() => import('@/components/category-chart'))
@@ -31,11 +32,13 @@ export default function Report({ statement, onClear }: { statement: Statement; o
   const months = useMemo(() => monthsIn(statement.transactions), [statement])
   const [period, setPeriod] = useState(months[0])
   const wholeStatement = period === allMonths
+  const periodLabel = wholeStatement ? 'All months' : formatMonth(period)
   const [tab, setTab] = useState('overview')
   const [filter, setFilter] = useState<Category | null>(null)
   const [edits, setEdits] = useState(() => new Map<number, Category>())
   const [modelLabels, setModelLabels] = useState(() => new Map<string, Category>())
   const [geminiLabels, setGeminiLabels] = useState(() => new Map<string, Category>())
+  const [geminiReview, setGeminiReview] = useState(() => new Map<number, Category>())
   const [availability, setAvailability] = useState<Availability | null>(null)
   const [running, setRunning] = useState(false)
   const [download, setDownload] = useState<number | null>(null)
@@ -53,29 +56,11 @@ export default function Report({ statement, onClear }: { statement: Statement; o
     }
   }, [])
 
-  const { transactions, cloudNames, merchants } = useMemo(() => {
-    const cloudNames = new Map<string, number>()
-    const merchants = new Set<string>()
-    const transactions = transactionsForPeriod(statement.transactions, period).map((transaction) => {
-      if (transaction.kind !== 'purchase') return transaction
-      const edit = edits.get(transaction.id)
-      if (edit) return { ...transaction, category: edit }
-      if (transaction.category !== 'uncategorized') return transaction
-
-      const local = modelLabels.get(transaction.merchant)
-      if (local && local !== 'uncategorized') return { ...transaction, category: local }
-
-      const name = merchantNames.get(transaction.id)
-      if (name) {
-        cloudNames.set(name, (cloudNames.get(name) ?? 0) + 1)
-        const label = geminiLabels.get(name)
-        if (label && label !== 'uncategorized') return { ...transaction, category: label }
-      }
-      if (transaction.merchant.length >= 3 && !local) merchants.add(transaction.merchant)
-      return transaction
-    })
-    return { transactions, cloudNames, merchants }
-  }, [statement, period, edits, modelLabels, geminiLabels, merchantNames])
+  const { transactions, groups, browserMerchants } = useMemo(() => categorizePurchases(
+    transactionsForPeriod(statement.transactions, period),
+    merchantNames,
+    { manual: edits, browser: modelLabels, gemini: geminiLabels, geminiReview },
+  ), [statement, period, edits, modelLabels, geminiLabels, geminiReview, merchantNames])
 
   const summary = useMemo(() => summarize(transactions), [transactions])
   const { totals, ranked, uncategorized } = summary
@@ -93,14 +78,14 @@ export default function Report({ statement, onClear }: { statement: Statement; o
   }
 
   async function improveCategories() {
-    if (aiRun.current || !merchants.size) return
+    if (aiRun.current || !browserMerchants.size) return
     const controller = new AbortController()
     aiRun.current = controller
     setRunning(true)
     setAiError(false)
 
     try {
-      await groupMerchants([...merchants], controller.signal, setDownload, (batch) => {
+      await groupMerchants([...browserMerchants], controller.signal, setDownload, (batch) => {
         if (!controller.signal.aborted) setModelLabels((previous) => new Map([...previous, ...batch]))
       })
       if (!controller.signal.aborted) setAvailability('available')
@@ -113,6 +98,23 @@ export default function Report({ statement, onClear }: { statement: Statement; o
         setDownload(null)
       }
     }
+  }
+
+  function applyGeminiBatch(scope: GeminiScope, batch: ReadonlyMap<string, Category>) {
+    if (scope === 'uncategorized') {
+      setGeminiLabels((previous) => new Map([...previous, ...batch]))
+      return
+    }
+
+    setGeminiReview((previous) => {
+      const updated = new Map(previous)
+      for (const [name, category] of batch) {
+        for (const id of groups.all.get(name)?.ids ?? []) {
+          if (category !== 'uncategorized' || !updated.has(id)) updated.set(id, category)
+        }
+      }
+      return updated
+    })
   }
 
   return (
@@ -136,7 +138,7 @@ export default function Report({ statement, onClear }: { statement: Statement; o
           }}>
             <SelectTrigger aria-label="Report period" className="min-h-11 w-full min-w-0 bg-card sm:w-auto">
               <CalendarDays aria-hidden="true" />
-              <SelectValue>{wholeStatement ? 'All months' : formatMonth(period)}</SelectValue>
+              <SelectValue>{periodLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={allMonths} className="min-h-11 md:min-h-0">All months</SelectItem>
@@ -208,12 +210,12 @@ export default function Report({ statement, onClear }: { statement: Statement; o
 
         <TabsContent value="categories" className={`${panelClass} space-y-4`}>
           <CategoryGrouping
-            names={cloudNames}
-            labels={geminiLabels}
+            groups={groups}
+            periodLabel={periodLabel}
             uncategorized={uncategorized?.count ?? 0}
-            browser={{ availability, hasMerchants: merchants.size > 0, running, download, failed: aiError }}
+            browser={{ availability, hasMerchants: browserMerchants.size > 0, running, download, failed: aiError }}
             onBrowser={() => { void improveCategories() }}
-            onGeminiBatch={(batch) => setGeminiLabels((previous) => new Map([...previous, ...batch]))}
+            onGeminiBatch={applyGeminiBatch}
           />
           {ranked.length > 0 ? (
             <Card className="min-w-0 [--card-spacing:--spacing(4)] sm:[--card-spacing:--spacing(6)]">

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { POST } from '../api/gemini.ts'
+import type { Category } from '../src/lib/categories.ts'
 import { geminiModelHeader } from '../src/lib/gemini-models.ts'
 import { classifyWithGemini, geminiBatchSize, geminiMerchantName, geminiMerchantNames, isGeminiResult } from '../src/lib/gemini.ts'
+import { categorizePurchases, transactionsForPeriod } from '../src/lib/report.ts'
 import { parseStatement } from '../src/lib/statement.ts'
 
 const key = 'synthetic-api-key-for-tests'
@@ -34,6 +36,49 @@ test('keeps recognizable merchants across the statement and excludes ambiguous p
   assert.equal(geminiMerchantName('STORE 12/01/2026'), null)
   assert.equal(geminiMerchantName('STORE +91 123 456 789'), null)
   assert.equal(geminiMerchantName('NEFT EXAMPLE'), null)
+})
+
+test('reviews automatic categories by merchant and respects manual edits and the selected period', () => {
+  const { transactions } = parseStatement([[
+    'HDFC Bank Credit Card Statement',
+    'Domestic Transactions',
+    '20/11/2026 AMAZON POS (Ref#987654321) C 85.00',
+    '19/11/2026 AMAZON C 35.00',
+    '18/11/2026 AMAZON C 55.00',
+    '17/11/2026 NOVA MART C 30.00',
+    '16/11/2026 ORION TRADING C 80.00',
+    '15/11/2026 SWIGGY C 50.00',
+    '14/11/2026 UPI JOHN EXAMPLE 123456789 C 900.00',
+    '13/11/2026 CREDIT CARD PAYMENT C 90.00 CR',
+    '20/10/2026 AMAZON C 25.00',
+  ]])
+  const names = geminiMerchantNames(transactions)
+  const november = transactionsForPeriod(transactions, '2026-11')
+  const labels = {
+    manual: new Map<number, Category>([[1, 'groceries']]),
+    browser: new Map<string, Category>([['ORION TRADING', 'bills']]),
+    gemini: new Map<string, Category>(),
+    geminiReview: new Map<number, Category>(),
+  }
+  const before = categorizePurchases(november, names, labels)
+  assert.deepEqual([...before.groups.uncategorized.keys()], ['NOVA MART'])
+  assert.deepEqual([...before.groups.all.keys()], ['AMAZON', 'NOVA MART', 'ORION TRADING', 'SWIGGY'])
+  assert.deepEqual(before.groups.all.get('AMAZON'), { ids: [0, 2], reviewed: false })
+
+  labels.gemini.set('NOVA MART', 'entertainment')
+  labels.geminiReview.set(0, 'bills').set(1, 'bills').set(2, 'bills')
+  labels.geminiReview.set(3, 'uncategorized').set(4, 'shopping').set(5, 'uncategorized')
+  const after = categorizePurchases(november, names, labels)
+  assert.deepEqual(after.transactions.slice(0, 6).map((transaction) => transaction.kind === 'purchase' && transaction.category), [
+    'bills', 'groceries', 'bills', 'entertainment', 'shopping', 'dining',
+  ])
+  assert.equal(after.groups.all.get('AMAZON')?.reviewed, true)
+  assert.equal(after.groups.uncategorized.size, 0)
+
+  const fullStatement = categorizePurchases(transactions, names, labels)
+  assert.deepEqual(fullStatement.groups.all.get('AMAZON'), { ids: [0, 2, 8], reviewed: false })
+  const october = fullStatement.transactions.at(-1)
+  assert.equal(october?.kind === 'purchase' && october.category, 'shopping')
 })
 
 test('relays only names with a compact schema and validates Gemini responses', async (t) => {
